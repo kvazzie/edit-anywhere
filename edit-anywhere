@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Open a plain-text draft in a floating Neovim window on Omarchy."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def notify(message):
+    print(message, file=sys.stderr)
+    subprocess.run(["notify-send", "Edit Anywhere", message], check=False)
+
+
+def runtime_dir():
+    path = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    info = path.lstat()
+    if (not path.is_absolute() or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("XDG_RUNTIME_DIR must be a private directory owned by this user.")
+    return path
+
+
+@contextmanager
+def watch_clipboard(mime=None):
+    # wl-paste gives each callback a pipe tied to that particular Wayland offer.
+    # Pass the pipe itself to the parent without reading any clipboard data.
+    receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
+    with receiver, sender:
+        receiver.settimeout(2)
+        command = ["wl-paste"]
+        if mime is not None:
+            command.extend(["--type", mime])
+        command.extend(["--watch", sys.executable, str(Path(__file__).resolve()),
+                        "_offer", str(sender.fileno())])
+        with subprocess.Popen(command, pass_fds=(sender.fileno(),)) as watcher:
+            try:
+                yield receiver
+            finally:
+                watcher.terminate()
+
+
+def receive_offer(channel):
+    try:
+        state, descriptors, _, _ = socket.recv_fds(channel, 32, 1)
+    except TimeoutError:
+        raise ValueError("No clipboard offer arrived in time. Select the text and try again.")
+    if len(descriptors) != 1:
+        raise ValueError("Incomplete clipboard offer.")
+    return state, os.fdopen(descriptors[0], "rb")
+
+
+def read_offer(stream):
+    limit = 8 * 1024 * 1024
+    data = subprocess.check_output(["head", "-c", str(limit + 1)], stdin=stream, timeout=5)
+    if not data or len(data) > limit or b"\x00" in data:
+        raise ValueError("Selection must be nonempty plain text of at most 8 MiB.")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Selection must contain UTF-8 text.") from None
+    return data
+
+
+def copy_selection(address):
+    if not re.fullmatch(r"0x[0-9a-fA-F]+", address):
+        raise ValueError("Cannot identify the source window.")
+    with watch_clipboard() as changes:
+        _, initial = receive_offer(changes)
+        initial.close()
+        reply = subprocess.check_output(
+            ["hyprctl", "eval", f'o.edit_anywhere_copy("{address}")'], text=True, timeout=2
+        )
+        if reply.strip() != "ok":
+            raise ValueError("The source window lost focus or the bindings are unavailable.")
+        state, offer = receive_offer(changes)
+        with offer:
+            if state != b"data":
+                raise ValueError("Selection is empty or marked sensitive.")
+            types = subprocess.check_output(["wl-paste", "--list-types"], timeout=2).decode().splitlines()
+            plain = next((t for t in types if t.lower().split(";")[0] == "text/plain"), None)
+            if plain is None and "UTF8_STRING" in types:
+                plain = "UTF8_STRING"
+            if plain is None:
+                raise ValueError("The selection does not offer plain text.")
+            text = read_offer(offer)
+
+        # The implicit offer has no MIME metadata in wl-clipboard 2.3. Check
+        # its bytes against an explicitly typed, independently marked stream.
+        with watch_clipboard(plain) as typed:
+            state, stream = receive_offer(typed)
+            with stream:
+                if state != b"data":
+                    raise ValueError("Selection is empty or marked sensitive.")
+                if read_offer(stream) != text:
+                    raise ValueError("Clipboard contents changed. Select the text and try again.")
+        if select.select([changes], [], [], 0)[0]:
+            raise ValueError("Clipboard changed again. Select the text and try again.")
+        return text
+
+
+def input_anchor(window):
+    pointer = json.loads(subprocess.check_output(["hyprctl", "-j", "cursorpos"]))
+    if window.get("pid") and window.get("at"):
+        try:
+            result = subprocess.check_output(
+                [sys.executable, str(Path(__file__).with_name("input-anchor")), str(window["pid"])],
+                timeout=0.45, stderr=subprocess.DEVNULL,
+            )
+            x, top, bottom = map(int, result.split())
+            width, height = window["size"]
+            if 0 <= x <= width and 0 <= top < bottom <= height:
+                left, y = window["at"]
+                return left + x, y + top, y + bottom
+        except (ValueError, subprocess.SubprocessError):
+            pass
+    return pointer["x"], pointer["y"], pointer["y"]
+
+
+def open_draft(mode, address):
+    runtime = runtime_dir()
+    window = json.loads(subprocess.check_output(["hyprctl", "-j", "activewindow"]))
+    position = input_anchor(window)
+    seed = b""
+    if mode == "selection":
+        if address is None:
+            address = window.get("address", "")
+        with (runtime / "edit-anywhere-copy.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seed = copy_selection(address)
+    directory = Path(tempfile.mkdtemp(prefix="edit-anywhere-", dir=runtime))
+    draft = directory / "Draft.md"
+    draft.write_bytes(seed)
+    (directory / "anchor").write_text(" ".join(map(str, position)))
+    session = directory.name.removeprefix("edit-anywhere-")
+    try:
+        subprocess.run([
+            "xdg-terminal-exec", f"--app-id=org.omarchy.EditAnywhere.d{session}", "--title=Edit Anywhere",
+            "-e", str(Path(__file__).resolve()), "edit", str(draft),
+        ], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        if draft.exists():
+            raise ValueError(f"Терминал завершился с ошибкой. Черновик: {draft}")
+        raise
+
+
+def edit(draft, before):
+    options = "setlocal nofixendofline nomodeline noundofile filetype=markdown"
+    profile = [] if os.environ.get("EDIT_ANYWHERE_NVIM_CONFIG") == "1" else ["--clean", "-u", "NONE", "--cmd", "let &runtimepath = $VIMRUNTIME"]
+    if not before.st_size:
+        options += " noendofline"
+    status = subprocess.run([
+        "nvim", *profile, "-i", "NONE", "-n", "--cmd", "set nomodeline noexrc",
+        "-c", "set nobackup nowritebackup", "-c", "syntax enable", "-c", options,
+        "--", str(draft)
+    ]).returncode
+    if status not in (0, 42):
+        raise ValueError(f"Neovim завершился с кодом {status}. Черновик: {draft}")
+    after = validate_draft(draft)
+    saved = (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns)
+    if status == 0 and saved and after.st_size:
+        with draft.open("rb") as content:
+            try:
+                subprocess.run(["wl-copy", "--sensitive", "--type", "text/plain;charset=utf-8"], stdin=content, check=True)
+            except (OSError, subprocess.CalledProcessError):
+                raise ValueError(f"Не удалось скопировать результат. Черновик: {draft}")
+    remove_draft(draft)
+
+
+def remove_draft(draft):
+    (draft.parent / "anchor").unlink(missing_ok=True)
+    draft.unlink()
+    draft.parent.rmdir()
+
+
+def validate_draft(draft):
+    if (draft.name != "Draft.md" or not re.fullmatch(r"edit-anywhere-[a-z0-9_]{8}", draft.parent.name)
+            or draft.parent.parent != runtime_dir()):
+        raise ValueError("Invalid draft path.")
+    directory = draft.parent.lstat()
+    info = draft.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+            or stat.S_IMODE(directory.st_mode) != 0o700 or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_nlink != 1):
+        raise ValueError("Invalid draft or session directory.")
+    return info
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("new", help="open an empty draft")
+    modes.add_parser("selection", help="copy the selection into a draft").add_argument("address", nargs="?")
+    modes.add_parser("edit", help="internal terminal entry point").add_argument("file", type=Path)
+    modes.add_parser("discard", help="remove one abandoned draft").add_argument("file", type=Path)
+    args = parser.parse_args()
+    if args.mode in ("edit", "discard"):
+        draft = args.file.absolute()
+        validate_draft(draft)
+        directory = os.open(draft.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("This draft is in use.")
+            before = validate_draft(draft)
+            if args.mode == "edit":
+                edit(draft, before)
+            else:
+                remove_draft(draft)
+        finally:
+            os.close(directory)
+    else:
+        open_draft(args.mode, getattr(args, "address", None))
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == "_offer":
+            with socket.socket(fileno=int(sys.argv[2])) as channel:
+                state = os.environ.get("CLIPBOARD_STATE", "unknown").encode()
+                socket.send_fds(channel, [state], [sys.stdin.fileno()])
+        else:
+            os.umask(0o077)
+            main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        notify(str(error))
+        sys.exit(1)
