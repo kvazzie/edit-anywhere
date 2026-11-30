@@ -1,35 +1,76 @@
 # Edit Anywhere
 
-A global Neovim draft window for Omarchy. The default terminal opens in the current workspace using a compact 480 × 176 floating window beside the text caret. When only field bounds are available it opens beside the field. If the application does not expose usable coordinates, it opens near the mouse pointer. The window fits inside the monitor’s work area. You can switch windows or workspaces and return to the same editor session.
+Open a floating Neovim window beside a text field on Omarchy. Start with a blank draft or bring the current selection with you. When the words are right, save with `:wq` and paste them wherever you want.
 
-| Action | Shortcut |
+[![Demo: open Neovim beside a release-note field, change Monday to Friday, then paste the finished sentence](docs/media/demo.gif)](docs/media/demo.mp4)
+
+**In the demo** · `Super+N` opens a draft → `b cw` changes the day → `:wq` copies the result → `Super+V` pastes it. [Watch the MP4](docs/media/demo.mp4)
+
+## Using the draft window
+
+| To… | Use |
 | --- | --- |
-| Start a new draft | Super + N |
-| Copy selected text into a new draft | Super + Alt + N |
-| Enlarge the draft or restore its compact position (Omarchy maximize toggle) | Super + Alt + F |
-| Save, close, and copy the result | `:wq` |
-| Cancel, including after an intermediate save | `:cq 42` |
-| Paste in your chosen field | Super + V |
+| Start with an empty buffer | `Super+N` |
+| Edit existing text | Select it in the source app, then press `Super+Alt+N` |
+| Enlarge the window or restore its size | `Super+Alt+F` (Omarchy maximize toggle) |
+| Save, close and copy a nonempty draft | `:wq` |
+| Discard the draft, even after an intermediate save | `:cq 42` |
+| Insert the result | Focus the destination and press `Super+V` |
 
-Each invocation opens a separate Markdown draft. Saving and closing with `:wq` copies the result if it is nonempty and has been saved during the session.
+Each draft opens in its own 480 × 176 floating window on the current workspace. You can switch windows or workspaces and come back to it. The window opens beside the caret when the app reports its position, beside the field when only its bounds are available, or near the pointer as a fallback.
 
-## Privacy and recovery
+The selection shortcut asks the source app to **copy**. Your original text stays in place until you paste over it. If the app drops the selection when focus changes, select the passage again before pasting. Drafts have Markdown highlighting and paste as plain text.
 
-Drafts live in owner-only directories under `$XDG_RUNTIME_DIR`. The default Neovim session skips user configuration and plugins and disables swap, ShaDa, persistent undo and backups. To load your own configuration, set `EDIT_ANYWHERE_NVIM_CONFIG=1` in the launch environment. Plugins and autocommands then have access to the draft.
+## Get started on Omarchy
 
-Selection import accepts up to 8 MiB of UTF-8 plain text. It rejects clipboard offers marked sensitive and stops if another clipboard change is observed during the transfer. Wayland clipboard offers do not identify the originating application to this utility. A concurrent copy can win the race to supply the first offer after the shortcut. The source application's Copy and your clipboard manager can also keep copies. The finished draft is marked sensitive as a hint to clipboard managers.
+The supplied shortcuts and window rules use Omarchy’s Hyprland Lua configuration. You’ll need Python 3.9+, Neovim, GNU coreutils, `notify-send`, `wl-clipboard` with `wl-copy --sensitive`, and `xdg-terminal-exec` with a terminal that accepts an application ID. Python GObject bindings for AT-SPI 2 enable caret and field positioning.
 
-Normal completion and cancellation remove the session files. A crash or a clipboard failure may leave a recovery file at `$XDG_RUNTIME_DIR/edit-anywhere-*/Draft.md` until the runtime directory is cleared, usually at logout. Run `./edit-anywhere edit "/exact/path/to/Draft.md"` in a terminal to resume a recovery draft under the same lock. To remove one abandoned draft, pass its exact path to `./edit-anywhere discard`. An editor launched by this tool holds a lock that prevents this command from deleting its draft.
+Clone the project and open a first draft from a terminal.
 
-## Local setup
+```sh
+git clone https://github.com/kvazzie/edit-anywhere.git ~/Dev/edit-anywhere
+~/Dev/edit-anywhere/edit-anywhere new
+```
 
-Requires Hyprland with Omarchy’s Lua bindings, Python 3.9+, Neovim, xdg-terminal-exec, wl-clipboard with `--sensitive` support, GNU coreutils and notify-send. Caret placement uses optional Python GObject bindings for AT-SPI 2. Run `./edit-anywhere new` to open a blank draft directly.
-
-Load the bindings from your personal Hyprland bindings file. The second argument is the same function that performs Copy on your desktop. Substitute your checkout path and the Copy callback defined by your configuration.
+For floating placement and global shortcuts, add the following to your personal Hyprland Lua bindings. The second argument tells Edit Anywhere how to send **Copy** to the focused app. This example sends `Ctrl+C` to a graphical text field. If your desktop already has a copy callback that handles terminals or alternate layouts, pass that callback here.
 
 ```lua
 local drafts = os.getenv("HOME") .. "/Dev/edit-anywhere"
-dofile(drafts .. "/bindings.lua")(drafts .. "/edit-anywhere", clipboard_key("code:54", true))
+
+local function copy_selection()
+  hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "down" }))
+  hl.timer(function()
+    hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "up" }))
+  end, { timeout = 50, type = "oneshot" })
+end
+
+dofile(drafts .. "/bindings.lua")(drafts .. "/edit-anywhere", copy_selection)
 ```
 
-The selection shortcut asks the source application to copy. Apps control what Copy does, including whether it copies a line when nothing is selected. If no new clipboard offer appears, the command reports an error. Finishing a draft places its text on the clipboard for manual paste.
+## Editor settings and privacy
+
+By default, Neovim skips user configuration and plugins. Swap, ShaDa history, persistent undo and backups are disabled. To use your own configuration, set `EDIT_ANYWHERE_NVIM_CONFIG=1` in the environment that launches the draft. Your plugins and autocommands can then read the text.
+
+Selection import accepts up to 8 MiB of UTF-8 plain text. It rejects offers marked sensitive and stops if it observes another clipboard change during transfer. Wayland does not tell the utility which app supplied the offer, so a concurrent copy can still arrive first. Apps decide what Copy does with an empty selection, and some copy the current line. The finished draft is marked sensitive as a hint to clipboard managers. The source app or clipboard history may retain a copy.
+
+<details>
+<summary><strong>Recover or discard an interrupted draft</strong></summary>
+
+Session files live in owner-only directories under `$XDG_RUNTIME_DIR`. Saving and closing normally, or cancelling with `:cq 42`, removes them. A crash or clipboard failure can leave a file at `$XDG_RUNTIME_DIR/edit-anywhere-*/Draft.md` until the runtime directory is cleared, usually at logout.
+
+From the checkout, pass the exact path of **one** recovery file to either command.
+
+```sh
+./edit-anywhere edit "/exact/path/to/Draft.md"
+./edit-anywhere discard "/exact/path/to/Draft.md"
+```
+
+The first command resumes the draft. The second removes it. An open Edit Anywhere session holds a lock that prevents its draft from being discarded.
+
+</details>
+
+## Acknowledgements
+
+Special thanks to the authors of **jacin**. Its Neovim window at the caret inspired the size and placement of our draft window. [jacin on GitHub](https://github.com/garypippi/jacin)
+
+Two other projects shaped the design discussion. **Omapop** showed how selecting text can start a desktop action on Omarchy. **GhostText** showed how a browser field can be edited in an external editor. [Omapop](https://github.com/jondkinney/omapop) · [GhostText](https://github.com/fregante/GhostText)
